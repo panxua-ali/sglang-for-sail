@@ -171,6 +171,7 @@ if [[ "$phase" == legacy ]]; then
 else
     python3 "$repo/test/run_suite.py" --hw ppu --suite extra-test-1-gpu-ppu --timeout-per-file 1200 \
         2>&1 | tee "$artifacts/sanity.log"
-    # Require five model sanity files, twelve kernel regressions and the DSA unit file.
-    grep -Fxq 'Test Summary: 18/18 passed' "$artifacts/sanity.log"
+    # Require every file in the suite to pass (20 files: model sanity, kernel
+    # regressions, the DSA unit file and the DeepSelect decode-paged test).
+    grep -Fxq 'Test Summary: 20/20 passed' "$artifacts/sanity.log"
 fi

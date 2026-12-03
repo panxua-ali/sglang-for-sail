@@ -102,6 +102,7 @@ class TestPPUCISuite(unittest.TestCase):
                 "kernels/ops/attention/test_dsa_tilelang_sparse_layout.py",
                 "kernels/ops/attention/test_gdn_pla_prefill.py",
                 "kernels/ops/attention/qsa/test_qsa_shared_k_verify.py",
+                "kernels/ops/attention/dsa/test_deepselect_decode_paged.py",
                 "kernels/ops/attention/dsv4/test_index_q_rope_pack_weights.py",
                 "unit/layers/attention/test_dsa_k_only_ppu.py",
                 "kernels/ops/attention/test_minimax_m3_msa_ppu_page_table_tail.py",
@@ -166,7 +167,7 @@ class TestPPUCISuite(unittest.TestCase):
                 (
                     "test",
                     (
-                        ("Test Summary: 18/18 passed", 0, 0),
+                        ("Test Summary: 20/20 passed", 0, 0),
                         ("Test Summary: 16/16 passed", 0, 1),
                         ("Test Summary: 15/15 passed", 0, 1),
                         ("Test Summary: 13/13 passed", 0, 1),
@@ -174,8 +175,8 @@ class TestPPUCISuite(unittest.TestCase):
                         ("Test Summary: 11/11 passed", 0, 1),
                         ("Test Summary: 9/9 passed", 0, 1),
                         ("Test Summary: 9/10 passed", 0, 1),
-                        ("Test Summary: 18/18 passed", 7, 7),
-                        ("Test Summary: 18/18 passed (incomplete)", 0, 1),
+                        ("Test Summary: 20/20 passed", 7, 7),
+                        ("Test Summary: 20/20 passed (incomplete)", 0, 1),
                         ("", 0, 1),
                     ),
                 ),
