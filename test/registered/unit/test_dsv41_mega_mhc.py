@@ -20,6 +20,10 @@ from types import MethodType, ModuleType, SimpleNamespace
 from typing import NamedTuple, Tuple
 from unittest.mock import Mock, patch
 
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
 SRC = Path(__file__).resolve().parents[3] / "python/sglang"
 ADAPTER = SRC / "kernels/ops/layernorm/mhc_mega.py"
 MODEL = SRC / "srt/models/deepseek_v4.py"
@@ -673,7 +677,10 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
                     Phase=SimpleNamespace(PREFILL=0),
                     Backend=SimpleNamespace(TC_PIECEWISE=0),
                 )
-                take = lambda t: Tensor((3, *t.shape[1:]), t.dtype, t.device)
+
+                def take(t):
+                    return Tensor((3, *t.shape[1:]), t.dtype, t.device)
+
                 tail = SimpleNamespace(
                     rows=take, cp_metadata=None, positions=None, scatter_indices=None
                 )
