@@ -121,3 +121,4 @@
 /docs/docs/advanced_features/paged_experts.mdx @N3mezis @BBuf
 /python/sglang/srt/layers/cp/ @Fridge003 @Shunkangz
 /python/sglang/srt/mem_cache/page_interleave.py @Shunkangz
+/test/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash-1017.yaml @yarenshenzhi97

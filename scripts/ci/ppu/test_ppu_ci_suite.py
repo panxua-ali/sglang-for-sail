@@ -308,7 +308,10 @@ class TestPPUCIWorkflow(unittest.TestCase):
     def test_device_jobs_require_build_and_cpu_checks(self):
         selftests = self.jobs["ppu-ci-selftest"]
         self.assertEqual(selftests["runs-on"], "ubuntu-latest")
-        self.assertCountEqual(selftests["needs"], ["check-changes", "pr-gate"])
+        self.assertCountEqual(selftests["needs"], ["check-changes"])
+        self.assertCountEqual(
+            self.jobs["check-changes"]["needs"], ["pr-gate", "pr-gate-perf"]
+        )
         self.assertIn(
             "bash scripts/ci/ppu/run_selftests.sh", selftests["steps"][-1]["run"]
         )
@@ -324,16 +327,18 @@ class TestPPUCIWorkflow(unittest.TestCase):
             self.jobs["pr-test-ppu-finish"]["needs"],
             [
                 "pr-gate",
+                "pr-gate-perf",
                 "check-changes",
                 "ppu-ci-selftest",
                 "ppu-build",
                 "ppu-cluster-config",
                 "ppu-fast-sanity",
+                "ppu-e2e-perf",
             ],
         )
         self.assertEqual(
             self.jobs["ppu-legacy-sanity"]["if"],
-            "inputs.run_legacy_sanity == true && needs.check-changes.outputs.ppu == 'true'",
+            "!cancelled() && inputs.run_legacy_sanity == true && needs.check-changes.outputs.ppu == 'true' && needs.ppu-build.result == 'success' && needs.ppu-cluster-config.result == 'success'",
         )
         self.assertIn(
             "needs.pr-gate.result == 'failure'",
@@ -462,33 +467,57 @@ class TestPPUCIWorkflow(unittest.TestCase):
     def test_finish_requires_each_recipe_dependency_when_in_scope(self):
         job = self.jobs["pr-test-ppu-finish"]
         finish = job["steps"][0]
-        for dependency in job["needs"]:
-            for status in ("success", "failure", "cancelled", "skipped"):
-                for in_scope in (True, False):
-                    with self.subTest(
-                        dependency=dependency, status=status, in_scope=in_scope
-                    ):
-                        needs = {name: {"result": "success"} for name in job["needs"]}
-                        needs[dependency] = {"result": status}
-                        result = subprocess.run(
-                            ["bash", "-e", "-o", "pipefail", "-c", finish["run"]],
-                            env=dict(
-                                os.environ,
-                                NEEDS_JSON=json.dumps(needs),
-                                PREFLIGHT_ONLY="false",
-                                SANITY_RESULT="success",
-                                PPU_IN_SCOPE=str(in_scope).lower(),
-                            ),
-                            capture_output=True,
-                            text=True,
-                            timeout=10,
-                        )
-                        allowed = {"success"} if in_scope else {"success", "skipped"}
-                        self.assertEqual(
-                            result.returncode == 0,
-                            status in allowed,
-                            result.stdout + result.stderr,
-                        )
+        for fast, perf in ((True, False), (False, True), (True, True)):
+            inactive = set()
+            if not fast:
+                inactive.update(("pr-gate", "ppu-fast-sanity"))
+            if not perf:
+                inactive.update(("pr-gate-perf", "ppu-e2e-perf"))
+            for dependency in job["needs"]:
+                for status in ("success", "failure", "cancelled", "skipped"):
+                    for in_scope in (True, False):
+                        with self.subTest(
+                            fast=fast,
+                            perf=perf,
+                            dependency=dependency,
+                            status=status,
+                            in_scope=in_scope,
+                        ):
+                            needs = {
+                                name: {
+                                    "result": "skipped"
+                                    if name in inactive
+                                    else "success"
+                                }
+                                for name in job["needs"]
+                            }
+                            needs[dependency] = {"result": status}
+                            result = subprocess.run(
+                                ["bash", "-e", "-o", "pipefail", "-c", finish["run"]],
+                                env=dict(
+                                    os.environ,
+                                    NEEDS_JSON=json.dumps(needs),
+                                    PREFLIGHT_ONLY="false",
+                                    FAST_APPROVED=str(fast).lower(),
+                                    PERF_APPROVED=str(perf).lower(),
+                                    SANITY_RESULT=needs["ppu-fast-sanity"]["result"],
+                                    PERF_RESULT=needs["ppu-e2e-perf"]["result"],
+                                    PPU_IN_SCOPE=str(in_scope).lower(),
+                                ),
+                                capture_output=True,
+                                text=True,
+                                timeout=10,
+                            )
+                            allowed = (
+                                {"success"}
+                                if in_scope and dependency not in inactive
+                                else {"success", "skipped"}
+                            )
+                            self.assertEqual(
+                                result.returncode == 0,
+                                status in allowed,
+                                result.stdout + result.stderr,
+                            )
 
 
 @unittest.skipUnless(

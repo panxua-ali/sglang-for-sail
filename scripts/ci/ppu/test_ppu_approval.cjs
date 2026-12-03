@@ -410,7 +410,7 @@ test("multinode host-access approval requires dedicated run-ci-ppu-multinode lab
 });
 
 test("PPU approval works with workload label alone and preserves dual-label compatibility", async () => {
-  for (const label of ["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode"]) {
+  for (const label of ["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode", "run-ci-ppu-e2e-perf"]) {
     const single = fixture(label);
     single.pr.labels = [{name: label}];
     assert.deepEqual(await approved.resolve(single), {approved: true, sha: head});
@@ -422,6 +422,28 @@ test("PPU approval works with workload label alone and preserves dual-label comp
     const runCiOnly = fixture(label);
     runCiOnly.pr.labels = [{name: "run-ci"}];
     assert.equal(await approved(runCiOnly), false);
+  }
+});
+
+test("performance workload label alone binds fresh current-head approval for every PR event", async () => {
+  for (const action of ["labeled", "synchronize", "reopened"]) {
+    const f = fixture("run-ci-ppu-e2e-perf");
+    f.pr.labels = [{name: f.label}];
+    f.context.payload.pull_request.labels = structuredClone(f.pr.labels);
+    f.context.payload.action = action;
+    f.context.payload.label = {name: f.label};
+    assert.deepEqual(await approved.resolve(f), {approved: true, sha: head});
+    assert.equal(await approved({...f, label: "run-ci-ppu-multinode"}), false);
+    assert.equal(await approved({...f, label: "run-ci-ppu"}), false);
+    assert.equal(await approved({...f, ref: other}), false);
+    f.change.timestamp = f.timeline[0].created_at;
+    assert.deepEqual(await approved.resolve(f), {approved: false, sha: ""});
+    f.change.timestamp = "2026-11-20T10:00:00Z";
+    f.timeline[0].actor.login = "contributor";
+    assert.equal(await approved(f), false);
+    f.timeline[0].actor.login = "maintainer";
+    f.pr.head.sha = other;
+    assert.equal(await approved(f), false);
   }
 });
 

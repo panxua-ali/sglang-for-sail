@@ -123,6 +123,8 @@ def main():
         else "native-build + sglang-release-runtime",
         outcome="pass" if outcome == "success" and retained else "fail",
     )
+    if env["TIER"] == "e2e-perf":
+        result["collection"] = "e2e-perf"
     if env.get("PPU_CI_BOARD") == "OAM-810E":
         result["board"] = "OAM-810E"
     if retained:

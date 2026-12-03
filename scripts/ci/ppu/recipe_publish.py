@@ -61,6 +61,13 @@ BASE = {
     "parser_checked",
     "sse_verified",
 }
+PERFORMANCE = {"collection", "ppu_count", "performance", "bench_s"}
+PERFORMANCE_METRICS = {
+    "output_throughput": ("higher", "tok/s"),
+    "output_throughput_per_ppu": ("higher", "tok/s/PPU"),
+    "ttft_mean_ms": ("lower", "ms"),
+    "tpot_mean_ms": ("lower", "ms"),
+}
 
 
 def validate_legacy(payload):
@@ -333,6 +340,229 @@ def _policy_contract(policy_path: Path) -> dict[str, object]:
     }
 
 
+def _yaml_block(text, key):
+    lines = [
+        line
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    indent = min((len(line) - len(line.lstrip()) for line in lines), default=0)
+    matches = [i for i, line in enumerate(lines) if line == " " * indent + key + ":"]
+    if len(matches) != 1:
+        raise ValueError("missing or ambiguous performance policy block")
+    start = matches[0] + 1
+    end = next(
+        (
+            i
+            for i in range(start, len(lines))
+            if len(lines[i]) - len(lines[i].lstrip()) <= indent
+        ),
+        len(lines),
+    )
+    children = lines[start:end]
+    width = min((len(line) - len(line.lstrip()) for line in children), default=0)
+    return "\n".join(line[width:] for line in children)
+
+
+def _performance_contract(policy_path):
+    contract = _policy_contract(policy_path)
+    key = contract["golden_model_key"]
+    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
+        raise ValueError("invalid performance golden key")
+    tier = _yaml_block(
+        _yaml_block(policy_path.read_text(encoding="utf-8"), "tiers"), "e2e-perf"
+    )
+    nodes = _yaml_block(_yaml_block(tier, "pd"), "nodes")
+    names, ranks, widths = set(), set(), []
+    for line in nodes.splitlines():
+        node = re.fullmatch(
+            r"([A-Za-z0-9][A-Za-z0-9_.-]*):\s*\{rank:\s*([0-9]+),\s*devices:\s*([0-9]+)\}",
+            line,
+        )
+        if node is None or node[1] in names or int(node[2]) in ranks:
+            raise ValueError("invalid performance allocation")
+        names.add(node[1])
+        ranks.add(int(node[2]))
+        widths.append(int(node[3]))
+    if (
+        not widths
+        or len(widths) > 128
+        or ranks != set(range(len(widths)))
+        or any(not 1 <= width <= 128 for width in widths)
+    ):
+        raise ValueError("invalid performance allocation")
+    stages = _yaml_block(tier, "stages")
+    records = re.split(r"(?m)^- ", stages)
+    if records[0]:
+        raise ValueError("invalid performance stages")
+    expected = set()
+    for record in records[1:]:
+        lines = record.splitlines()
+        if not lines or not lines[0].startswith("id: "):
+            raise ValueError("invalid performance stage entry")
+        stage_id = _unquote_yaml_scalar(lines[0][4:])
+        body = "\n".join(line[2:] for line in lines[1:])
+        keys = re.findall(r"(?m)^([A-Za-z0-9_]+):", body)
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate performance stage field")
+        fields = _extract_top_scalars(body)
+        if fields.get("kind") != "bench" or fields.get("engine") != "sglang_bench":
+            raise ValueError("invalid performance stage kind")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", stage_id):
+            raise ValueError("invalid performance stage ID")
+        concurrency = fields.get("concurrencies", "")
+        if concurrency:
+            concurrencies = json.loads(concurrency)
+        else:
+            entries = _yaml_block(body, "concurrencies").splitlines()
+            if any(not re.fullmatch(r"- [0-9]+", entry) for entry in entries):
+                raise ValueError("invalid performance concurrency list")
+            concurrencies = [int(entry[2:]) for entry in entries]
+        requests = int(fields["request_count"])
+        repeats = int(fields["repeats"])
+        if (
+            not isinstance(concurrencies, list)
+            or not concurrencies
+            or not 1 <= requests <= 100000
+            or not 1 <= repeats <= 10
+        ):
+            raise ValueError("invalid performance workload")
+        for concurrency in concurrencies:
+            if type(concurrency) is not int or not 1 <= concurrency <= 4096:
+                raise ValueError("invalid performance concurrency")
+            for repeat in range(1, repeats + 1):
+                identity = (stage_id, concurrency, requests, repeat)
+                if identity in expected:
+                    raise ValueError("duplicate performance sample")
+                expected.add(identity)
+    if not expected or len(expected) > 32:
+        raise ValueError("invalid performance sample count")
+    path = (
+        policy_path.resolve().parents[4]
+        / "test/ppu/golden"
+        / f"performance_{key}_{contract['chip']}.json"
+    )
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+        raise ValueError("missing checked-in performance golden")
+    golden = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        type(golden) is not dict
+        or golden.get("schema_version") != 2
+        or golden.get("model") != key
+        or golden.get("chip") != contract["chip"]
+        or type(golden.get("performance")) is not dict
+    ):
+        raise ValueError("invalid checked-in performance golden")
+    return sum(widths), expected, golden["performance"]
+
+
+def _validate_performance(payload, policy_path):
+    passing = payload["outcome"] == "pass"
+    if payload.get("collection", "e2e-perf") != "e2e-perf":
+        raise ValueError("invalid performance collection")
+    if "ppu_count" in payload and (
+        type(payload["ppu_count"]) is not int or not 1 <= payload["ppu_count"] <= 16384
+    ):
+        raise ValueError("invalid total PPU count")
+    samples = payload.get("performance", [])
+    if type(samples) is not list or len(samples) > 32:
+        raise ValueError("invalid performance samples")
+    allocation, expected, golden = (
+        _performance_contract(policy_path) if passing or samples else (None, None, None)
+    )
+    if samples and payload.get("ppu_count") != allocation:
+        raise ValueError("performance allocation does not match policy")
+    seen = set()
+    for sample in samples:
+        if type(sample) is not dict or set(sample) != {
+            "id",
+            "concurrency",
+            "requests",
+            "repeat",
+            "metrics",
+            "golden_passed",
+        }:
+            raise ValueError("invalid performance sample")
+        if not isinstance(sample["id"], str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", sample["id"]
+        ):
+            raise ValueError("invalid performance stage ID")
+        if any(
+            type(sample[key]) is not int or not 1 <= sample[key] <= limit
+            for key, limit in (
+                ("concurrency", 4096),
+                ("requests", 100000),
+                ("repeat", 10),
+            )
+        ):
+            raise ValueError("invalid performance sample identity")
+        identity = (
+            sample["id"],
+            sample["concurrency"],
+            sample["requests"],
+            sample["repeat"],
+        )
+        if identity in seen or identity not in expected:
+            raise ValueError("duplicate or unconfigured performance sample")
+        seen.add(identity)
+        metrics = sample["metrics"]
+        if (
+            type(sample["golden_passed"]) is not bool
+            or type(metrics) is not dict
+            or set(metrics) != set(PERFORMANCE_METRICS)
+            or any(
+                type(value) not in (int, float)
+                or not math.isfinite(value)
+                or value <= 0
+                for value in metrics.values()
+            )
+        ):
+            raise ValueError("invalid performance metrics")
+        if "ppu_count" not in payload or not math.isclose(
+            metrics["output_throughput_per_ppu"] * payload["ppu_count"],
+            metrics["output_throughput"],
+            rel_tol=1e-9,
+        ):
+            raise ValueError("incorrect total PPU normalization")
+        if passing or sample["golden_passed"]:
+            reference = golden.get(sample["id"])
+            if (
+                type(reference) is not dict
+                or type(reference.get("metrics")) is not dict
+                or set(reference["metrics"]) != set(PERFORMANCE_METRICS)
+            ):
+                raise ValueError("missing performance golden metrics")
+            for metric, (direction, unit) in PERFORMANCE_METRICS.items():
+                rule = reference["metrics"][metric]
+                if (
+                    type(rule) is not dict
+                    or set(rule) != {"value", "direction", "unit", "tolerance_pct"}
+                    or rule["direction"] != direction
+                    or rule["unit"] != unit
+                    or type(rule["value"]) not in (int, float)
+                    or not math.isfinite(rule["value"])
+                    or rule["value"] <= 0
+                    or type(rule["tolerance_pct"]) not in (int, float)
+                    or not math.isfinite(rule["tolerance_pct"])
+                    or not 0 <= rule["tolerance_pct"] < 100
+                ):
+                    raise ValueError("invalid performance golden rule")
+                boundary = rule["value"] * (
+                    1
+                    + (-1 if direction == "higher" else 1) * rule["tolerance_pct"] / 100
+                )
+                if (
+                    metrics[metric] < boundary
+                    if direction == "higher"
+                    else metrics[metric] > boundary
+                ):
+                    raise ValueError("performance golden gate failed")
+            if not sample["golden_passed"]:
+                raise ValueError("performance sample did not meet gate")
+    if passing and (payload.get("ppu_count") != allocation or seen != expected):
+        raise ValueError("passing performance result lacks configured samples")
+
+
 def validate(payload):
     if type(payload) is not dict:
         raise ValueError("invalid result")
@@ -356,8 +586,13 @@ def validate(payload):
         if payload["board"] != "OAM-810E":
             raise ValueError("unexpected Recipe board")
         meta.add("board")
-    tier_fields = {"fast_sanity": FAST, "model_sanity": NIGHTLY}.get(tier)
-    if tier_fields is None or set(payload) - (meta | BASE | tier_fields):
+    tier_fields = {
+        "fast_sanity": FAST,
+        "model_sanity": NIGHTLY,
+        "e2e-perf": PERFORMANCE,
+    }.get(tier)
+    base_fields = BASE - {"sse_verified"} if tier == "e2e-perf" else BASE
+    if tier_fields is None or set(payload) - (meta | base_fields | tier_fields):
         raise ValueError("unexpected result field")
     policy_path = _model_policy_root() / f"{payload['model']}.yaml"
     if (
@@ -452,6 +687,8 @@ def validate(payload):
             raise ValueError(
                 "missing checked-in golden cannot claim a golden comparison"
             )
+    if tier == "e2e-perf":
+        _validate_performance(payload, policy_path)
     if payload["outcome"] == "pass":
         collecting_baseline = (
             tier == "model_sanity"
@@ -467,7 +704,7 @@ def validate(payload):
             raise ValueError("missing checked-in golden for model_sanity")
         required = (
             (meta - {"failure_phase", "runtime_versions"})
-            | BASE
+            | base_fields
             | (tier_fields - {"fallback_reason"})
         )
         if payload["route"] == "prebuilt-image":
@@ -480,7 +717,11 @@ def validate(payload):
             or "failure_phase" in payload
             or not all(
                 payload[key]
-                for key in ("private_retention", "parser_checked", "sse_verified")
+                for key in (
+                    ("private_retention", "parser_checked")
+                    if tier == "e2e-perf"
+                    else ("private_retention", "parser_checked", "sse_verified")
+                )
             )
         ):
             raise ValueError("passing result lacks evidence")
@@ -536,6 +777,8 @@ def publish(payload, artifact, summary, console):
         title = (
             "PPU Single-Device Sanity"
             if payload["schema"] == LEGACY_SCHEMA
+            else "PPU E2E Performance"
+            if payload.get("tier") == "e2e-perf"
             else "PPU Recipe Sanity"
         )
         output.write(f"## {title}\n\n```json\n" + canonical + "\n```\n")

@@ -967,6 +967,229 @@ class RecipeContractTest(unittest.TestCase):
 
 
 class RunEvidenceTest(unittest.TestCase):
+    def performance_result(self):
+        result = fast_result()
+        result.pop("layer_override")
+        result.pop("sse_verified")
+        golden = json.loads(
+            (
+                REPO_ROOT
+                / "test/ppu/golden/performance_deepseek_v41_flash_1017_mxfp4_890p.json"
+            ).read_text()
+        )
+        stage_id, reference = next(iter(golden["performance"].items()))
+        result.update(
+            model="deepseek-v4.1-flash-1017",
+            tier="e2e-perf",
+            collection="e2e-perf",
+            ppu_count=32,
+            bench_s=15,
+            performance=[
+                {
+                    "id": stage_id,
+                    "concurrency": 128,
+                    "requests": 1280,
+                    "repeat": 1,
+                    "metrics": {
+                        key: rule["value"] for key, rule in reference["metrics"].items()
+                    },
+                    "golden_passed": True,
+                }
+            ],
+        )
+        return result
+
+    def test_performance_publication_rechecks_workload_and_golden(self):
+        result = self.performance_result()
+        validate(result)
+        for field, value in (
+            ("requests", 128),
+            ("concurrency", 1),
+            ("repeat", 2),
+            ("golden_passed", False),
+            ("id", "unconfigured"),
+        ):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(result)
+                changed["performance"][0][field] = value
+                with self.assertRaises(ValueError):
+                    validate(changed)
+        for metric in result["performance"][0]["metrics"]:
+            for value in (float("nan"), 0, -1):
+                with self.subTest(metric=metric, value=value):
+                    changed = copy.deepcopy(result)
+                    changed["performance"][0]["metrics"][metric] = value
+                    with self.assertRaises(ValueError):
+                        validate(changed)
+        for field, value in (
+            ("ppu_count", 16),
+            ("performance", []),
+            ("collection", "model_sanity"),
+            ("sse_verified", True),
+            ("private_retention", False),
+        ):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate({**result, field: value})
+        changed = copy.deepcopy(result)
+        changed["performance"][0]["metrics"]["ttft_mean_ms"] *= 1.2
+        with self.assertRaisesRegex(ValueError, "golden gate failed"):
+            validate(changed)
+        with (
+            patch(
+                "recipe_publish._performance_contract",
+                side_effect=ValueError("missing golden"),
+            ),
+            self.assertRaises(ValueError),
+        ):
+            validate(result)
+        validate(
+            {
+                **result,
+                "outcome": "fail",
+                "performance": [],
+                "failure_phase": "readiness_timeout",
+            }
+        )
+
+    def test_performance_policy_rejects_ambiguous_allocation_and_stages(self):
+        policy = DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
+        original = policy.read_text()
+        read_text = Path.read_text
+        for before, after in (
+            ("prefill-0: {rank: 0, devices: 8}", 'prefill-0: {rank: 0, devices: "8"}'),
+            ("prefill-0: {rank: 0, devices: 8}", "prefill-0: {rank: 0, devices: 8.5}"),
+            ("prefill-1: {rank: 1, devices: 8}", "prefill-0: {rank: 1, devices: 8}"),
+            ("prefill-1: {rank: 1, devices: 8}", "prefill-1: {rank: 0, devices: 8}"),
+            ("decode-1: {rank: 3, devices: 8}", "decode-1: {rank: 4, devices: 8}"),
+            (
+                "- id: bench-100k-1k-c128-prefix97",
+                "- kind: bench\n        id: bench-100k-1k-c128-prefix97",
+            ),
+            (
+                "concurrencies: [128]",
+                "concurrencies:\n          - 128\n          - invalid",
+            ),
+            ("request_count: 1280", "request_count: 1280\n        request_count: 1"),
+        ):
+            changed = original.replace(before, after)
+            self.assertNotEqual(changed, original)
+            with (
+                self.subTest(after=after),
+                patch.object(
+                    Path,
+                    "read_text",
+                    autospec=True,
+                    side_effect=lambda path, *args, **kwargs: (
+                        changed if path == policy else read_text(path, *args, **kwargs)
+                    ),
+                ),
+                self.assertRaises(ValueError),
+            ):
+                validate(self.performance_result())
+
+    def test_failed_performance_report_cannot_claim_unverified_samples(self):
+        result = {**self.performance_result(), "outcome": "fail"}
+        validate(result)
+        for field, value in (
+            ("id", "unconfigured"),
+            ("requests", 128),
+            ("concurrency", 1),
+        ):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(result)
+                changed["performance"][0][field] = value
+                with self.assertRaises(ValueError):
+                    validate(changed)
+        with self.assertRaises(ValueError):
+            validate({**result, "ppu_count": 24})
+        result["performance"][0]["metrics"]["ttft_mean_ms"] *= 1.2
+        with self.assertRaisesRegex(ValueError, "golden gate failed"):
+            validate(result)
+        result["performance"][0]["golden_passed"] = False
+        validate(result)
+
+    def test_performance_report_preserves_failure_without_runner_summary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            destination = Path(temp) / "public.json"
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "PPU_CI_ARTIFACT_DIR": temp,
+                        "RECIPE_OUTCOME": "failure",
+                        "TIER": "e2e-perf",
+                        "MODEL_KEY": "deepseek-v4.1-flash-1017",
+                        "PPU_CI_SOURCE_SHA": "a" * 40,
+                    },
+                ),
+                patch.object(sys, "argv", ["recipe_report", str(destination)]),
+                patch("recipe_report.retain", side_effect=PermissionError),
+            ):
+                self.assertEqual(report_recipe(), 1)
+            result = json.loads(destination.read_text())
+            self.assertEqual(result["collection"], "e2e-perf")
+            self.assertFalse(result["private_retention"])
+            validate(result)
+
+    def test_performance_retains_private_bench_and_rank_logs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            archive, source = root / "archive", root / "source"
+            archive.mkdir(mode=0o700)
+            files = (
+                "launcher.log",
+                "provenance.json",
+                "results/summary.json",
+                "results/bench-stage-c128-r1.jsonl",
+                "results/bench-stage-c128-r1.log",
+                "results/sglang_serve_router.log",
+                "results/sglang_serve_prefill-0.log",
+                "results/router-validation.log",
+                "results/pd-launched.json",
+                "ranks/rank-2/results/sglang_serve_decode.log",
+                "ranks/barrier/exit-rank-2.json",
+            )
+            for name in files:
+                path = source / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("{}\n")
+            (source / "results/bench-symlink.log").symlink_to(source / "launcher.log")
+            retain(
+                {
+                    "TIER": "e2e-perf",
+                    "MODEL_KEY": "deepseek-v4.1-flash-1017",
+                    "PPU_CI_SOURCE_SHA": "a" * 40,
+                    "GITHUB_RUN_ID": "1",
+                    "GITHUB_RUN_ATTEMPT": "1",
+                    "PPU_CI_PRIVATE_RESULTS_ROOT": str(archive),
+                    "RUNNER_TEMP": str(root / "runner"),
+                    "GITHUB_WORKSPACE": str(root / "workspace"),
+                    "PPU_CI_ARTIFACT_DIR": str(source),
+                    "RECIPE_OUTCOME": "success",
+                }
+            )
+            destination = (
+                archive
+                / "sglang/logs/sglang-for-sail/1-1"
+                / ("a" * 12)
+                / "e2e-perf/deepseek-v4.1-flash-1017"
+            )
+            index = json.loads((destination / "index.json").read_text())
+            self.assertEqual(
+                set(index["files"]),
+                {
+                    name if name.startswith("ranks/") else Path(name).name
+                    for name in files
+                },
+            )
+            self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o700)
+            self.assertTrue(
+                all(
+                    stat.S_IMODE((destination / name).stat().st_mode) == 0o600
+                    for name in index["files"]
+                )
+            )
+
     def test_metrics_require_present_and_zero_for_all_series(self):
         names = ("sglang:num_running_reqs", "sglang:num_queue_reqs")
         first, second = names
