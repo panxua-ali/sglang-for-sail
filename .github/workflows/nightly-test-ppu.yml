@@ -624,8 +624,6 @@ jobs:
           persist-credentials: false
       - name: Orchestrate PPU Pod with private logs
         id: cluster
-        env:
-          PPU_CI_MLA_MODEL_PATH: ${{ inputs.tier == 'ppu_unit_test' && vars.PPU_CI_MLA_MODEL_PATH || '' }}
         shell: bash
         run: |
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
@@ -759,8 +757,6 @@ jobs:
           persist-credentials: false
       - name: Orchestrate PPU Pod with private logs
         id: cluster
-        env:
-          PPU_CI_MLA_MODEL_PATH: ${{ inputs.tier == 'ppu_unit_test' && vars.PPU_CI_MLA_MODEL_PATH || '' }}
         shell: bash
         run: |
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
