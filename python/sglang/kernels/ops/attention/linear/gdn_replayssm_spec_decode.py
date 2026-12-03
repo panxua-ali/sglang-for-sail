@@ -1173,8 +1173,9 @@ def _cursor_accepts_state_batch_indices(fn) -> bool:
         return False
 
 
-def _pla_gdn_replayssm_module():
-    if not (is_sail() and envs.SGLANG_SAIL_PLA_CUDA.get()):
+@functools.lru_cache(maxsize=4)
+def _get_pla_gdn_replayssm_module_cached(is_sail_device: bool, use_pla_cuda: bool):
+    if not (is_sail_device and use_pla_cuda):
         return None
     try:
         mod = importlib.import_module("pla.decode.gdn_replayssm_sglang")
@@ -1193,6 +1194,12 @@ def _pla_gdn_replayssm_module():
         )
         return None
     return mod
+
+
+def _pla_gdn_replayssm_module():
+    return _get_pla_gdn_replayssm_module_cached(
+        is_sail(), envs.SGLANG_SAIL_PLA_CUDA.get()
+    )
 
 
 def gdn_replayssm_spec_decode(
@@ -1272,7 +1279,8 @@ def gdn_replayssm_spec_decode(
             _is_pla_device(q.device)
             and launch_mode in ("both", "verify", "flush")
             and dot_precision in ("tf32", "ieee")
-            and 1 <= key_dim <= 256
+            and _is_power_of_two(key_dim)
+            and key_dim <= 256
             and 1 <= max_spec_len <= 32
             and _is_power_of_two(max_cache_len)
             and max_cache_len >= max_spec_len

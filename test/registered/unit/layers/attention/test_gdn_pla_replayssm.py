@@ -283,6 +283,8 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
         pla_device=True,
     ):
         stack = ExitStack()
+        gdn_mod._get_pla_gdn_replayssm_module_cached.cache_clear()
+        stack.callback(gdn_mod._get_pla_gdn_replayssm_module_cached.cache_clear)
         stack.enter_context(envs.SGLANG_SAIL_PLA_CUDA.override(enabled))
         stack.enter_context(patch.object(gdn_mod, "is_sail", return_value=sail))
         if pla_device:
@@ -322,6 +324,17 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
         )
         self.assertEqual(kwargs["dt_bias"].dtype, torch.bfloat16)
 
+        # Repeated hot-path probes hit the lru_cache without re-importing.
+        with (
+            self._pla_env(pla_mod=pla_mod, enabled=True),
+            patch.object(
+                gdn_mod.importlib, "import_module", return_value=pla_mod
+            ) as import_mock,
+        ):
+            self.assertIs(gdn_mod._pla_gdn_replayssm_module(), pla_mod)
+            self.assertIs(gdn_mod._pla_gdn_replayssm_module(), pla_mod)
+            self.assertEqual(import_mock.call_count, 1)
+
         # Disabling SGLANG_SAIL_PLA_CUDA routes back to Triton.
         calls.clear()
         with (
@@ -345,6 +358,7 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
 
     def test_verify_falls_back_on_unsupported_shapes_and_legacy_pla(self):
         cases = (
+            ("non_power_of_two_K", dict(K=96, V=128)),
             ("non_power_of_two_L", dict(L=12)),
             ("oversized_K", dict(K=512, V=128)),
             ("shared_mem_overflow", dict(K=256, V=128, T=16, L=16)),
