@@ -5856,6 +5856,10 @@ class DeepseekV4ForCausalLM(
                 "w8a8_int8",
                 "w8a8_fp8",
                 "w4a8_int8",
+                # mixed_precision_w4 assumes channelwise scales here. This
+                # rename also affects blockwise weight_scale_inv, so blockwise
+                # quantization is currently unsupported by this mapping.
+                "mixed_precision_w4",
             ):
                 name = name.replace(".weight_scale_inv", ".weight_scale")
 
@@ -5996,18 +6000,6 @@ class DeepseekV4ForCausalLM(
         def auto_weight_loader(module):
             return getattr(module, "weight_loader", default_weight_loader)
 
-        def resolve_scale_name(name):
-            if (
-                _is_sail
-                and self.quant_config is not None
-                and self.quant_config.get_name() == "mixed_precision_w4"
-                and name.endswith("weight_scale_inv")
-                and name not in params_dict
-                and name.removesuffix("_inv") in params_dict
-            ):
-                return name.removesuffix("_inv")
-            return name
-
         if is_nextn:
             nextn_layer_prefix = f"model.layers.{nextn_layer_id}"
             nextn_spec_weight_names_out_of_layer = [
@@ -6135,7 +6127,7 @@ class DeepseekV4ForCausalLM(
                             continue
                         if ("mlp.experts." in name) and name not in params_dict:
                             continue
-                        name = resolve_scale_name(name.replace(weight_name, param_name))
+                        name = name.replace(weight_name, param_name)
                         if name.endswith(".bias") and name not in params_dict:
                             continue
                         if name not in params_dict and name.startswith("mtp"):
@@ -6157,9 +6149,7 @@ class DeepseekV4ForCausalLM(
                             param_name, weight_name, expert_id, shard_id = mapping
                             if weight_name not in name:
                                 continue
-                            resolved_name = resolve_scale_name(
-                                name.replace(weight_name, param_name)
-                            )
+                            resolved_name = name.replace(weight_name, param_name)
                             if resolved_name not in params_dict:
                                 skip_unmaterialized_expert_param = True
                                 continue
@@ -6274,10 +6264,8 @@ class DeepseekV4ForCausalLM(
                                 )
                             ):
                                 is_q = ".wq_a." in name
-                                param_name = resolve_scale_name(
-                                    name.replace(
-                                        ".wq_a." if is_q else ".wkv.", ".wqkv_a."
-                                    )
+                                param_name = name.replace(
+                                    ".wq_a." if is_q else ".wkv.", ".wqkv_a."
                                 )
                                 bucket = cache_wqkv_a_weight.setdefault(param_name, {})
                                 shard_key = "q" if is_q else "kv"
@@ -6303,7 +6291,6 @@ class DeepseekV4ForCausalLM(
                                     loaded_params.add(param_name)
                                     cache_wqkv_a_weight.pop(param_name)
                             else:
-                                name = resolve_scale_name(name)
                                 if (
                                     "k_scale" in name or "v_scale" in name
                                 ) and name not in params_dict:
