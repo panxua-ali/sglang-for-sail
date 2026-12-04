@@ -1022,6 +1022,22 @@ def deep_moe_impl_fused(
             swiglu_limit=swiglu_limit,
             expert_ids=expert_ids if use_fused_path else None,
         )
+    elif (
+        envs.SGLANG_SAIL_W4A8_FUSED_ACT_QUANT.get()
+        and activation != "situ"
+        and gemm1_alpha is None
+        and gemm1_limit is None
+        and (use_int8 or use_int4_w4a8)
+    ):
+        # Non-masked contiguous layout only: reads the gate/up halves once and
+        # writes int8 plus the per-token scale, skipping the bf16 round trip.
+        # Rows past num_recv_tokens are padding and are never consumed by the
+        # down GEMM, so their garbage activations are harmless.
+        from sglang.kernels.ops.activation.silu_mul_quant_int8 import (
+            silu_and_mul_post_quant_int8,
+        )
+
+        a, a_scale = silu_and_mul_post_quant_int8(out1, swiglu_limit=swiglu_limit)
     else:
         if activation == "situ":
             out2 = situ_and_mul(

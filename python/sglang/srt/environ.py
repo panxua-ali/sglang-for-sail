@@ -2794,6 +2794,10 @@ class Envs:
     # Fused SiLU+Mul + per-token fp8 quant JIT kernel in the channel-wise
     # masked DeepGEMM path. Set =0 to fall back to the Triton implementation.
     SGLANG_SAIL_SILU_MUL_MASKED_QUANT_FP8_CHANNEL_CUDA = EnvBool(True)
+    # Fused SiLU+Mul + per-token int8 quant Triton kernel for the non-masked
+    # W4A8-Int8 DeepGEMM MoE activation. Read per call, so one running server
+    # can A/B it without a restart.
+    SGLANG_SAIL_W4A8_FUSED_ACT_QUANT = EnvBool(False)
     SGLANG_SAIL_NORMAL_DISPATCH_TIMEOUT = EnvInt(1000)
     SGLANG_SAIL_BF16_INDEXER = EnvBool(False)
     # QSA (Qwen sparse attention) sparse-attention compute: route through the
